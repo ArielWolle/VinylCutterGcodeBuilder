@@ -149,18 +149,31 @@ export function parseSvgMetadata(svgText: string, idPrefix: string): SvgMetadata
 }
 
 /**
- * Total sampled points across an entire document are capped to this budget so that complex,
- * many-node SVGs (icon packs, traced raster images, etc.) can't blow up import time. The step
- * length is derived from the document's total geometry length divided by this budget, so simple
- * SVGs still get fine (sub-0.35 user-unit) detail while huge ones degrade gracefully instead of
- * freezing the tab.
+ * Sampling works in screen px (what getCTM() maps to), never in an element's own user units: the
+ * unit size of an SVG's viewBox is arbitrary (inches, feet, 1000-unit font em squares...), so a step
+ * in user units can be anything from far too coarse to far too fine.
+ *
+ * Each shape is first sampled at a fixed step, then every interval is split in half wherever the
+ * curve's midpoint strays from the straight chord between its ends. That puts points exactly where
+ * they are needed: sharp letter corners are found (they would be cut off by fixed-step sampling) and
+ * curves get as many points as their curvature requires, while straight edges stay cheap.
  */
-const TARGET_TOTAL_SAMPLE_POINTS = 12000;
-const MIN_STEP_LEN = 0.35;
+const TARGET_INITIAL_POINTS = 40000;
+const MIN_STEP_PX = 1.5;
 const MIN_STEPS_PER_SHAPE = 3;
-const MAX_STEPS_PER_SHAPE = 1500;
+const MAX_STEPS_PER_SHAPE = 4000;
+/** Allowed gap between the curve and its flattened chord (px; 0.1 px is about 0.03 mm). */
+const FLATNESS_TOL_PX = 0.1;
+/** Smallest interval worth splitting (px); a corner is pinned down to about this precision. */
+const MIN_SPLIT_PX = 0.05;
+const MAX_POINTS_PER_SHAPE = 20000;
 
-function samplePoints(el: SVGGeometryElement, ctm: DOMMatrix, total: number, stepLen: number): [number, number][] {
+/** Px per user unit along an element's path, from its transform to the viewport. */
+function pxPerUnit(ctm: DOMMatrix): number {
+  return Math.sqrt(Math.abs(ctm.a * ctm.d - ctm.b * ctm.c)) || 1;
+}
+
+function samplePoints(el: SVGGeometryElement, ctm: DOMMatrix, total: number, stepPx: number): [number, number][] {
   if (!Number.isFinite(total) || total <= 0) {
     // Degenerate (e.g. a point). Still try to sample a single point.
     try {
@@ -172,20 +185,41 @@ function samplePoints(el: SVGGeometryElement, ctm: DOMMatrix, total: number, ste
     }
   }
 
-  let steps = Math.ceil(total / stepLen);
-  steps = Math.max(steps, MIN_STEPS_PER_SHAPE);
-  steps = Math.min(steps, MAX_STEPS_PER_SHAPE);
+  const at = (len: number): [number, number] => {
+    const tp = el.getPointAtLength(len).matrixTransform(ctm);
+    return [tp.x, tp.y];
+  };
+  const unit = pxPerUnit(ctm);
+  const steps = Math.min(Math.max(Math.ceil((total * unit) / stepPx), MIN_STEPS_PER_SHAPE), MAX_STEPS_PER_SHAPE);
 
-  const pts: [number, number][] = [];
-  for (let i = 0; i <= steps; i++) {
+  const pts: [number, number][] = [at(0)];
+  const refine = (l0: number, p0: [number, number], l1: number, p1: [number, number]) => {
+    if (pts.length < MAX_POINTS_PER_SHAPE && (l1 - l0) * unit > MIN_SPLIT_PX) {
+      const lm = (l0 + l1) / 2;
+      const pm = at(lm);
+      const dx = p1[0] - p0[0];
+      const dy = p1[1] - p0[1];
+      const chord = Math.hypot(dx, dy);
+      const off = chord > 1e-9 ? Math.abs((pm[0] - p0[0]) * dy - (pm[1] - p0[1]) * dx) / chord : Math.hypot(pm[0] - p0[0], pm[1] - p0[1]);
+      if (off > FLATNESS_TOL_PX) {
+        refine(l0, p0, lm, pm);
+        refine(lm, pm, l1, p1);
+        return;
+      }
+    }
+    pts.push(p1);
+  };
+
+  let prevLen = 0;
+  let prevPt = pts[0];
+  for (let i = 1; i <= steps; i++) {
     const len = (i / steps) * total;
-    const p = el.getPointAtLength(len);
-    const tp = p.matrixTransform(ctm);
-    pts.push([tp.x, tp.y]);
+    refine(prevLen, prevPt, len, at(len));
+    prevLen = len;
+    prevPt = pts[pts.length - 1];
   }
   return pts;
 }
-
 /** Hands control back to the browser for a frame so it can paint UI updates and stay responsive
  *  during long-running synchronous work like sampling a complex SVG's geometry. */
 function yieldToMain(): Promise<void> {
@@ -406,13 +440,13 @@ export async function flattenSvgGeometry(svgText: string): Promise<FlattenedPath
         }
 
         candidates.push({ el: geomEl, ctm, total, closed, partIdx: i, partGroup, partLabel, color });
-        totalLenAll += Math.max(total, 0);
+        totalLenAll += Math.max(total, 0) * pxPerUnit(ctm);
       }
 
       if (i % YIELD_EVERY_N_ELEMENTS === 0) await yieldToMain();
     }
 
-    const stepLen = Math.max(MIN_STEP_LEN, totalLenAll / TARGET_TOTAL_SAMPLE_POINTS);
+    const stepLen = Math.max(MIN_STEP_PX, totalLenAll / TARGET_INITIAL_POINTS);
 
     // Pass 2: sample each shape at a resolution derived from the shared budget above, and map
     // straight into the item's local (Y-up, bottom-left origin) mm space.
