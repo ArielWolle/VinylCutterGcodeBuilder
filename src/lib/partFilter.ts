@@ -31,8 +31,15 @@ export function isColorDisabled(item: Pick<SvgItem, "disabledColors">, color: st
 }
 
 /** True if this path is part of the cut: neither its element nor its colour has been switched off. */
-export function isPathIncluded(item: Pick<SvgItem, "excludedParts" | "disabledColors">, path: FlattenedPath): boolean {
+export function isPathIncluded(item: Pick<SvgItem, "excludedParts" | "disabledColors" | "soloParts">, path: FlattenedPath): boolean {
+  if (item.soloParts?.length && !item.soloParts.includes(path.partIdx)) return false;
   return !isPartExcluded(item, path.partIdx) && !isColorDisabled(item, path.color);
+}
+
+/** The custom group whose members are exactly the given selection, if there is one. */
+export function matchingGroup(item: Pick<SvgItem, "partGroups">, selection: number[]) {
+  const sel = new Set(selection);
+  return (item.partGroups ?? []).find((g) => g.parts.length === sel.size && g.parts.every((p) => sel.has(p)));
 }
 
 export function includedPaths(item: SvgItem): FlattenedPath[] {
@@ -56,7 +63,7 @@ export function listParts(item: SvgItem): PartInfo[] {
       color: p.color,
       pathCount: 1,
       excluded,
-      included: !excluded && !isColorDisabled(item, p.color),
+      included: isPathIncluded(item, p),
     });
   }
   return [...byIdx.values()].sort((a, b) => a.idx - b.idx);

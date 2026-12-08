@@ -3,7 +3,7 @@ import { persist } from "zustand/middleware";
 import type { EditorTool, FlattenedPath, FrameSettings, ItemTransform, SizeLimit, SvgItem } from "../types";
 import { flattenSvgGeometry, parseSvgDocSize, parseSvgMetadata } from "../lib/svgFlatten";
 import { defaultTransform, itemCenter, itemWorldBBox, localToWorld } from "../lib/geometryTransform";
-import { AUTO_EXCLUDE_GROUP_RE, expandToGroups, listColors, includedPaths } from "../lib/partFilter";
+import { AUTO_EXCLUDE_GROUP_RE, expandToGroups, listColors, includedPaths, matchingGroup } from "../lib/partFilter";
 
 // In-flight flatten promises, kept outside the reactive store (purely a de-dupe cache, never
 // rendered) so multiple callers (e.g. clicking "Generate G-code" while a background flatten is
@@ -168,6 +168,19 @@ function tightenToIncluded(item: SvgItem): SvgItem {
   return { ...resized, transform: { ...item.transform, x: anchor.x - origin.x, y: anchor.y - origin.y } };
 }
 
+/**
+ * Keeps "only the selected group cuts" in step with the selection: the item whose picked sections
+ * are exactly one custom group cuts just that group; every other item cuts normally.
+ */
+function soloItems(items: SvgItem[], id: string | null, selection: number[]): SvgItem[] {
+  return items.map((i) => {
+    const group = i.id === id ? matchingGroup(i, selection) : undefined;
+    const next = group ? [...group.parts] : undefined;
+    const same = (i.soloParts ?? []).length === (next ?? []).length && (next ?? []).every((p) => i.soloParts?.includes(p));
+    return same ? i : tightenToIncluded({ ...i, soloParts: next });
+  });
+}
+
 /** Applies fn to one item by id. A hoisted function so the store's actions can use it; it only runs
  *  after useDesignStore exists. */
 function mapItem(id: string, fn: (item: SvgItem) => SvgItem) {
@@ -189,7 +202,7 @@ export const useDesignStore = create<DesignState>()(
 
       setFrame: (frame) => set((s) => ({ frame: { ...s.frame, ...frame } })),
       setSizeLimit: (limit) => set((s) => ({ sizeLimit: { ...s.sizeLimit, ...limit } })),
-      setTool: (tool) => set({ tool, measure: { a: null, b: null }, selectedParts: [] }),
+      setTool: (tool) => set((s) => ({ tool, measure: { a: null, b: null }, selectedParts: [], items: soloItems(s.items, null, []) })),
       setView: (view) => set((s) => ({ view: { ...s.view, ...view } })),
 
       importSvgFile: async (file: File) => {
@@ -295,7 +308,12 @@ export const useDesignStore = create<DesignState>()(
         }));
       },
 
-      selectItem: (id) => set((s) => ({ selectedId: id, selectedParts: s.selectedId === id ? s.selectedParts : [] })),
+      selectItem: (id) =>
+        set((s) => {
+          const same = s.selectedId === id;
+          const selectedParts = same ? s.selectedParts : [];
+          return { selectedId: id, selectedParts, items: soloItems(s.items, id, selectedParts) };
+        }),
 
       pickParts: (id, partIdxs, additive) =>
         set((s) => {
@@ -303,20 +321,22 @@ export const useDesignStore = create<DesignState>()(
           if (!item) return s;
           const picked = expandToGroups(item, partIdxs);
           const current = s.selectedId === id ? s.selectedParts : [];
-          if (!additive) return { selectedId: id, selectedParts: picked };
-          const allIn = picked.every((p) => current.includes(p));
-          const next = allIn ? current.filter((p) => !picked.includes(p)) : [...new Set([...current, ...picked])];
-          return { selectedId: id, selectedParts: next };
+          let next = picked;
+          if (additive) {
+            const allIn = picked.every((p) => current.includes(p));
+            next = allIn ? current.filter((p) => !picked.includes(p)) : [...new Set([...current, ...picked])];
+          }
+          return { selectedId: id, selectedParts: next, items: soloItems(s.items, id, next) };
         }),
 
-      clearPartSelection: () => set({ selectedParts: [] }),
+      clearPartSelection: () => set((s) => ({ selectedParts: [], items: soloItems(s.items, null, []) })),
 
       groupSelectedParts: (id, name) =>
         set((s) => {
           if (s.selectedParts.length < 2) return s;
           const sel = new Set(s.selectedParts);
           return {
-            items: s.items.map((i) => {
+            items: soloItems(s.items.map((i) => {
               if (i.id !== id) return i;
               // A section lives in one group at a time: drop the picked ones from any older group.
               const older = (i.partGroups ?? [])
@@ -325,20 +345,24 @@ export const useDesignStore = create<DesignState>()(
               const n = (i.partGroups?.length ?? 0) + 1;
               const group = { id: crypto.randomUUID(), name: name?.trim() || `Group ${n}`, parts: [...sel] };
               return { ...i, partGroups: [...older, group] };
-            }),
+            }), id, s.selectedParts),
           };
         }),
 
       ungroup: (id, groupId) =>
         set((s) => ({
-          items: s.items.map((i) => (i.id === id ? { ...i, partGroups: (i.partGroups ?? []).filter((g) => g.id !== groupId) } : i)),
+          items: soloItems(
+            s.items.map((i) => (i.id === id ? { ...i, partGroups: (i.partGroups ?? []).filter((g) => g.id !== groupId) } : i)),
+            s.selectedId,
+            s.selectedParts
+          ),
         })),
 
       deleteSelectedParts: (id) => {
         const picked = get().selectedParts;
         if (picked.length === 0) return;
         get().setPartsExcluded(id, picked, true);
-        set({ selectedParts: [] });
+        set((s) => ({ selectedParts: [], items: soloItems(s.items, null, []) }));
       },
 
       updateTransform: (id, transform) =>
@@ -430,7 +454,7 @@ export const useDesignStore = create<DesignState>()(
       partialize: (state) => ({
         frame: state.frame,
         sizeLimit: state.sizeLimit,
-        items: state.items.map((i) => ({ ...i, paths: null })),
+        items: state.items.map((i) => ({ ...i, paths: null, soloParts: undefined })),
         selectedId: state.selectedId,
         view: state.view,
       }),

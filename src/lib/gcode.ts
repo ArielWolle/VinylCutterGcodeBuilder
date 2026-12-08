@@ -183,9 +183,12 @@ export function generateGcode(
     pointCount,
     estimatedLengthMm,
     segments,
-    warnings: outsideFramePaths > 0
+    warnings: [
+      ...items.filter((i) => i.visible && i.soloParts?.length).map((i) => `Only the selected group of "${i.name}" is cut (${i.soloParts!.length} shape${i.soloParts!.length === 1 ? "" : "s"}); deselect it to cut everything.`),
+      ...(outsideFramePaths > 0
       ? [`${outsideFramePaths} path${outsideFramePaths === 1 ? "" : "s"} fall outside the ${frame.widthMm}\u00D7${frame.heightMm} mm cutting frame - the cut would run past the vinyl/machine area.`]
-      : [],
+      : []),
+    ],
   };
 }
 

@@ -89,6 +89,8 @@ export interface SvgItem {
   partsInitialized?: boolean;
   /** User-made groups of source elements (FlattenedPath.partIdx) that are selected and deleted together. */
   partGroups?: PartGroup[];
+  /** While a custom group is selected, only its source elements are cut. Never saved: it follows the selection. */
+  soloParts?: number[];
 }
 
 /** How the head is actuated between travel and work moves. */

@@ -60,6 +60,7 @@ export function CutFiltersSection({ item }: { item: SvgItem }) {
   const pickParts = useDesignStore((s) => s.pickParts);
   const setTool = useDesignStore((s) => s.setTool);
   const tool = useDesignStore((s) => s.tool);
+  const clearPartSelection = useDesignStore((s) => s.clearPartSelection);
 
   const colors = useMemo(() => listColors(item), [item.paths, item.disabledColors]);
   const parts = useMemo(() => listParts(item), [item.paths, item.excludedParts, item.disabledColors]);
@@ -93,11 +94,19 @@ export function CutFiltersSection({ item }: { item: SvgItem }) {
           </button>
         </div>
       )}
+      {item.soloParts && item.soloParts.length > 0 && (
+        <p className="warn small">
+          Cutting only the selected group ({item.soloParts.length} shapes).{" "}
+          <button className="btn small" onClick={clearPartSelection}>
+            Cut everything
+          </button>
+        </p>
+      )}
       {(item.partGroups ?? []).length > 0 && (
         <ul className="filter-list">
           {(item.partGroups ?? []).map((g) => (
             <li key={g.id} className="filter-row">
-              <button className="btn small" title="Pick this group" onClick={() => pickParts(item.id, g.parts, false)}>
+              <button className="btn small" title="Select this group - only its shapes are cut while it is selected" onClick={() => pickParts(item.id, g.parts, false)}>
                 {g.name} ({g.parts.length})
               </button>
               <button className="btn small" onClick={() => ungroup(item.id, g.id)}>
