@@ -81,9 +81,6 @@ export interface SvgItem {
   disabledColors?: string[];
   /** Set once the first geometry flatten has auto-excluded reference/"do not cut" groups. */
   partsInitialized?: boolean;
-  /** Set on a fresh import: after the first flatten, scale the item down to the size limit and
-   *  centre it on the frame. */
-  fitOnReady?: boolean;
 }
 
 /** How the head is actuated between travel and work moves. */

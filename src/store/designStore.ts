@@ -157,16 +157,6 @@ function tightenToIncluded(item: SvgItem): SvgItem {
   return { ...resized, transform: { ...item.transform, x: anchor.x - origin.x, y: anchor.y - origin.y } };
 }
 
-/** Moves the item to the middle of the frame, ignoring rotation (used right after import). */
-function centerOnFrame(item: SvgItem, frame: FrameSettings): SvgItem {
-  const w = item.naturalWidthMm * item.transform.scaleX;
-  const h = item.naturalHeightMm * item.transform.scaleY;
-  return {
-    ...item,
-    transform: { ...item.transform, x: (frame.widthMm - w) / 2, y: (frame.heightMm - h) / 2 },
-  };
-}
-
 /** Applies fn to one item by id. A hoisted function so the store's actions can use it; it only runs
  *  after useDesignStore exists. */
 function mapItem(id: string, fn: (item: SvgItem) => SvgItem) {
@@ -177,7 +167,7 @@ export const useDesignStore = create<DesignState>()(
   persist(
     (set, get) => ({
       frame: DEFAULT_FRAME,
-      sizeLimit: { enabled: true, widthMm: DEFAULT_FRAME.widthMm, heightMm: DEFAULT_FRAME.heightMm },
+      sizeLimit: { enabled: false, widthMm: DEFAULT_FRAME.widthMm, heightMm: DEFAULT_FRAME.heightMm },
       items: [],
       selectedId: null,
       tool: "select",
@@ -215,7 +205,6 @@ export const useDesignStore = create<DesignState>()(
             locked: false,
             excludedParts: [],
             disabledColors: [],
-            fitOnReady: true,
           };
           set((s) => ({ items: [...s.items, item], selectedId: id }));
 
@@ -276,11 +265,6 @@ export const useDesignStore = create<DesignState>()(
             }
 
             next = tightenToIncluded(next);
-
-            if (next.fitOnReady) {
-              const fitted = { ...next, transform: limitTransform(next, next.transform, s.sizeLimit), fitOnReady: false };
-              next = centerOnFrame(fitted, s.frame);
-            }
 
             return { items: s.items.map((i) => (i.id === id ? next : i)) };
           });
