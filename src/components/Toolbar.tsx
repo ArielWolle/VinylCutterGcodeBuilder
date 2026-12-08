@@ -5,6 +5,7 @@ import type { EditorTool } from "../types";
 
 const TOOLS: { id: EditorTool; label: string; icon: string }[] = [
   { id: "select", label: "Select / Move", icon: "\u2196" },
+  { id: "parts", label: "Select sections (click a shape; Shift = add; Delete removes it)", icon: "\u25A3" },
   { id: "pan", label: "Pan", icon: "\u270B" },
   { id: "measure", label: "Measure", icon: "\u21F2" },
 ];

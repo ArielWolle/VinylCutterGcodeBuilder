@@ -53,6 +53,13 @@ export function CutFiltersSection({ item }: { item: SvgItem }) {
   const soloColor = useDesignStore((s) => s.soloColor);
   const setPartsExcluded = useDesignStore((s) => s.setPartsExcluded);
   const resetCutFilters = useDesignStore((s) => s.resetCutFilters);
+  const selectedParts = useDesignStore((s) => s.selectedParts);
+  const groupSelectedParts = useDesignStore((s) => s.groupSelectedParts);
+  const deleteSelectedParts = useDesignStore((s) => s.deleteSelectedParts);
+  const ungroup = useDesignStore((s) => s.ungroup);
+  const pickParts = useDesignStore((s) => s.pickParts);
+  const setTool = useDesignStore((s) => s.setTool);
+  const tool = useDesignStore((s) => s.tool);
 
   const colors = useMemo(() => listColors(item), [item.paths, item.disabledColors]);
   const parts = useMemo(() => listParts(item), [item.paths, item.excludedParts, item.disabledColors]);
@@ -67,6 +74,41 @@ export function CutFiltersSection({ item }: { item: SvgItem }) {
 
   return (
     <>
+      <h3>Sections</h3>
+      {tool !== "parts" ? (
+        <button className="btn small" onClick={() => setTool("parts")}>
+          Pick sections on the canvas
+        </button>
+      ) : (
+        <p className="muted small">Click shapes on the canvas (Shift adds more).</p>
+      )}
+      {selectedParts.length > 0 && (
+        <div className="btn-row">
+          <span className="muted small">{selectedParts.length} picked</span>
+          <button className="btn small" disabled={selectedParts.length < 2} onClick={() => groupSelectedParts(item.id)}>
+            Group
+          </button>
+          <button className="btn small danger" onClick={() => deleteSelectedParts(item.id)}>
+            Delete
+          </button>
+        </div>
+      )}
+      {(item.partGroups ?? []).length > 0 && (
+        <ul className="filter-list">
+          {(item.partGroups ?? []).map((g) => (
+            <li key={g.id} className="filter-row">
+              <button className="btn small" title="Pick this group" onClick={() => pickParts(item.id, g.parts, false)}>
+                {g.name} ({g.parts.length})
+              </button>
+              <button className="btn small" onClick={() => ungroup(item.id, g.id)}>
+                Ungroup
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="muted small">Delete / Backspace removes the picked sections; Ctrl+G groups them. Removed shapes can be put back in the Parts list below.</p>
+
       <div className="panel-header-row">
         <h3>Colours to cut</h3>
         {filtered && (

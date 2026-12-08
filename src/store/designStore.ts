@@ -3,7 +3,7 @@ import { persist } from "zustand/middleware";
 import type { EditorTool, FlattenedPath, FrameSettings, ItemTransform, SizeLimit, SvgItem } from "../types";
 import { flattenSvgGeometry, parseSvgDocSize, parseSvgMetadata } from "../lib/svgFlatten";
 import { defaultTransform, itemCenter, itemWorldBBox, localToWorld } from "../lib/geometryTransform";
-import { AUTO_EXCLUDE_GROUP_RE, listColors, includedPaths } from "../lib/partFilter";
+import { AUTO_EXCLUDE_GROUP_RE, expandToGroups, listColors, includedPaths } from "../lib/partFilter";
 
 // In-flight flatten promises, kept outside the reactive store (purely a de-dupe cache, never
 // rendered) so multiple callers (e.g. clicking "Generate G-code" while a background flatten is
@@ -27,6 +27,8 @@ interface DesignState {
   sizeLimit: SizeLimit;
   items: SvgItem[];
   selectedId: string | null;
+  /** Source elements picked with the "Select sections" tool, for grouping or deleting. Not saved. */
+  selectedParts: number[];
   tool: EditorTool;
   view: ViewState;
   measure: MeasurePoints;
@@ -51,6 +53,15 @@ interface DesignState {
   setItemLocked: (id: string, locked: boolean) => void;
   reorderItem: (id: string, direction: "up" | "down") => void;
   renameItem: (id: string, name: string) => void;
+
+  /** Picks the section(s) under a click (whole custom groups at a time); `additive` toggles them. */
+  pickParts: (id: string, partIdxs: number[], additive: boolean) => void;
+  clearPartSelection: () => void;
+  /** Joins the selected sections into one named group. */
+  groupSelectedParts: (id: string, name?: string) => void;
+  ungroup: (id: string, groupId: string) => void;
+  /** Removes the selected sections from the cut and the canvas (restorable from the Parts list). */
+  deleteSelectedParts: (id: string) => void;
 
   /** Excludes (or re-includes) source elements, identified by FlattenedPath.partIdx, from the cut. */
   setPartsExcluded: (id: string, partIdxs: number[], excluded: boolean) => void;
@@ -170,6 +181,7 @@ export const useDesignStore = create<DesignState>()(
       sizeLimit: { enabled: false, widthMm: DEFAULT_FRAME.widthMm, heightMm: DEFAULT_FRAME.heightMm },
       items: [],
       selectedId: null,
+      selectedParts: [],
       tool: "select",
       view: { pixelsPerMm: 2.2, panX: 40, panY: 40 },
       measure: { a: null, b: null },
@@ -177,7 +189,7 @@ export const useDesignStore = create<DesignState>()(
 
       setFrame: (frame) => set((s) => ({ frame: { ...s.frame, ...frame } })),
       setSizeLimit: (limit) => set((s) => ({ sizeLimit: { ...s.sizeLimit, ...limit } })),
-      setTool: (tool) => set({ tool, measure: { a: null, b: null } }),
+      setTool: (tool) => set({ tool, measure: { a: null, b: null }, selectedParts: [] }),
       setView: (view) => set((s) => ({ view: { ...s.view, ...view } })),
 
       importSvgFile: async (file: File) => {
@@ -283,14 +295,64 @@ export const useDesignStore = create<DesignState>()(
         }));
       },
 
-      selectItem: (id) => set({ selectedId: id }),
+      selectItem: (id) => set((s) => ({ selectedId: id, selectedParts: s.selectedId === id ? s.selectedParts : [] })),
+
+      pickParts: (id, partIdxs, additive) =>
+        set((s) => {
+          const item = s.items.find((i) => i.id === id);
+          if (!item) return s;
+          const picked = expandToGroups(item, partIdxs);
+          const current = s.selectedId === id ? s.selectedParts : [];
+          if (!additive) return { selectedId: id, selectedParts: picked };
+          const allIn = picked.every((p) => current.includes(p));
+          const next = allIn ? current.filter((p) => !picked.includes(p)) : [...new Set([...current, ...picked])];
+          return { selectedId: id, selectedParts: next };
+        }),
+
+      clearPartSelection: () => set({ selectedParts: [] }),
+
+      groupSelectedParts: (id, name) =>
+        set((s) => {
+          if (s.selectedParts.length < 2) return s;
+          const sel = new Set(s.selectedParts);
+          return {
+            items: s.items.map((i) => {
+              if (i.id !== id) return i;
+              // A section lives in one group at a time: drop the picked ones from any older group.
+              const older = (i.partGroups ?? [])
+                .map((g) => ({ ...g, parts: g.parts.filter((p) => !sel.has(p)) }))
+                .filter((g) => g.parts.length > 1);
+              const n = (i.partGroups?.length ?? 0) + 1;
+              const group = { id: crypto.randomUUID(), name: name?.trim() || `Group ${n}`, parts: [...sel] };
+              return { ...i, partGroups: [...older, group] };
+            }),
+          };
+        }),
+
+      ungroup: (id, groupId) =>
+        set((s) => ({
+          items: s.items.map((i) => (i.id === id ? { ...i, partGroups: (i.partGroups ?? []).filter((g) => g.id !== groupId) } : i)),
+        })),
+
+      deleteSelectedParts: (id) => {
+        const picked = get().selectedParts;
+        if (picked.length === 0) return;
+        get().setPartsExcluded(id, picked, true);
+        set({ selectedParts: [] });
+      },
 
       updateTransform: (id, transform) =>
-        set((s) => ({
-          items: s.items.map((i) =>
-            i.id === id ? { ...i, transform: limitTransform(i, { ...i.transform, ...transform }, s.sizeLimit) } : i
-          ),
-        })),
+        set((s) => {
+          // Moving never changes size, so only a scale edit is held to the size limit.
+          const resizes = "scaleX" in transform || "scaleY" in transform;
+          return {
+            items: s.items.map((i) => {
+              if (i.id !== id) return i;
+              const next = { ...i.transform, ...transform };
+              return { ...i, transform: resizes ? limitTransform(i, next, s.sizeLimit) : next };
+            }),
+          };
+        }),
 
       fitItemToLimit: (id) =>
         set((s) => ({
@@ -352,6 +414,14 @@ export const useDesignStore = create<DesignState>()(
     }),
     {
       name: "vcgb-design-state",
+      // v2: the size limit used to default to on and shrank imported/moved items. Sessions saved
+      // before that was fixed get it switched off once; it stays whatever the user sets afterwards.
+      version: 2,
+      migrate: (persisted, version) => {
+        const state = persisted as { sizeLimit?: SizeLimit };
+        if (version < 2 && state.sizeLimit) state.sizeLimit = { ...state.sizeLimit, enabled: false };
+        return state as never;
+      },
       // Persist the whole design session (cutting frame, imported items + their placement,
       // selection, pan/zoom) so reloading the page picks up right where you left off. Flattened
       // cut geometry (`paths`) is deliberately dropped before saving - it can be a large amount

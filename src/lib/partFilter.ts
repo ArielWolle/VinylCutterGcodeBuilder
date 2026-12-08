@@ -77,3 +77,23 @@ export function skippedPartIdxs(item: SvgItem): number[] {
   for (const p of item.paths ?? []) if (!isPathIncluded(item, p)) out.add(p.partIdx);
   return [...out];
 }
+
+/** Elements the user removed: hidden on the canvas, as opposed to merely dimmed by a colour filter. */
+export function removedPartIdxs(item: SvgItem): number[] {
+  return item.excludedParts ?? [];
+}
+
+/** Elements left out of the cut only because their colour is switched off. */
+export function dimmedPartIdxs(item: SvgItem): number[] {
+  const removed = new Set(removedPartIdxs(item));
+  return skippedPartIdxs(item).filter((idx) => !removed.has(idx));
+}
+
+/** Widens a set of clicked elements to every member of any custom group they belong to. */
+export function expandToGroups(item: Pick<SvgItem, "partGroups">, idxs: number[]): number[] {
+  const out = new Set(idxs);
+  for (const g of item.partGroups ?? []) {
+    if (g.parts.some((p) => out.has(p))) for (const p of g.parts) out.add(p);
+  }
+  return [...out];
+}

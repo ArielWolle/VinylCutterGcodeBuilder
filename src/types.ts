@@ -30,6 +30,12 @@ export interface FlattenedPath {
   color: string;
 }
 
+export interface PartGroup {
+  id: string;
+  name: string;
+  parts: number[];
+}
+
 /** Limit on how large an item may be placed (axis-aligned size after rotation). */
 export interface SizeLimit {
   enabled: boolean;
@@ -81,6 +87,8 @@ export interface SvgItem {
   disabledColors?: string[];
   /** Set once the first geometry flatten has auto-excluded reference/"do not cut" groups. */
   partsInitialized?: boolean;
+  /** User-made groups of source elements (FlattenedPath.partIdx) that are selected and deleted together. */
+  partGroups?: PartGroup[];
 }
 
 /** How the head is actuated between travel and work moves. */
@@ -127,7 +135,7 @@ export interface MachineSettings {
   decimals: number;
 }
 
-export type EditorTool = "select" | "pan" | "measure";
+export type EditorTool = "select" | "parts" | "pan" | "measure";
 
 export interface LogEntry {
   id: number;

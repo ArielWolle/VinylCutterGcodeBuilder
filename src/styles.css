@@ -108,6 +108,9 @@ body {
   touch-action: none;
   cursor: default;
 }
+.canvas-svg.tool-parts {
+  cursor: crosshair;
+}
 .canvas-svg.tool-pan {
   cursor: grab;
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDesignStore } from "../store/designStore";
 import { itemCenter, itemWorldCorners, localToWorld } from "../lib/geometryTransform";
-import { skippedPartIdxs } from "../lib/partFilter";
+import { dimmedPartIdxs, removedPartIdxs } from "../lib/partFilter";
 import { PART_IDX_ATTR } from "../lib/svgFlatten";
 import type { SvgItem } from "../types";
 
@@ -29,6 +29,16 @@ type DragMode =
     }
   | { kind: "rotate"; id: string; center: Pt }
   | { kind: "pan"; startPointer: Pt; startPan: Pt }
+  | {
+      kind: "marquee";
+      /** Pointer positions in client pixels. */
+      start: Pt;
+      cur: Pt;
+      /** Shape under the pointer at press, picked on release if the pointer never dragged. */
+      hit: { itemId: string; idx: number } | null;
+      additive: boolean;
+      active: boolean;
+    }
   | null;
 
 /** Natural-unit corner flags (0/1 along each axis), matching itemWorldCorners' [TL,TR,BR,BL] order. */
@@ -40,6 +50,7 @@ const CORNER_FLAGS: [number, number][] = [
 ];
 
 const HANDLE_R = 6;
+const MARQUEE_THRESHOLD_PX = 4;
 const ROTATE_OFFSET_PX = 26;
 
 export function CanvasArea() {
@@ -54,6 +65,12 @@ export function CanvasArea() {
   const updateTransform = useDesignStore((s) => s.updateTransform);
   const setView = useDesignStore((s) => s.setView);
   const setMeasurePoint = useDesignStore((s) => s.setMeasurePoint);
+  const selectedParts = useDesignStore((s) => s.selectedParts);
+  const pickParts = useDesignStore((s) => s.pickParts);
+  const clearPartSelection = useDesignStore((s) => s.clearPartSelection);
+  const deleteSelectedParts = useDesignStore((s) => s.deleteSelectedParts);
+  const groupSelectedParts = useDesignStore((s) => s.groupSelectedParts);
+  const removeItem = useDesignStore((s) => s.removeItem);
 
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<DragMode>(null);
@@ -128,6 +145,29 @@ export function CanvasArea() {
     return () => el.removeEventListener("wheel", handleWheel);
   }, [setView]);
 
+  // Delete removes the picked sections, or the whole selected item if no sections are picked.
+  // Ctrl+G groups the picked sections, Escape drops the pick.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      const st = useDesignStore.getState();
+      if (!st.selectedId) return;
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        if (st.selectedParts.length > 0) deleteSelectedParts(st.selectedId);
+        else removeItem(st.selectedId);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        groupSelectedParts(st.selectedId);
+      } else if (e.key === "Escape") {
+        clearPartSelection();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [deleteSelectedParts, removeItem, groupSelectedParts, clearPartSelection]);
+
   const beginMove = (item: SvgItem, world: Pt) => {
     dragRef.current = {
       kind: "move",
@@ -175,6 +215,23 @@ export function CanvasArea() {
       return;
     }
 
+    if (tool === "parts") {
+      const hitEl = (e.target as Element).closest?.(`[${PART_IDX_ATTR}]`);
+      const owner = hitEl?.closest("svg[data-item-id]");
+      const idx = hitEl && hitEl.tagName.toLowerCase() !== "g" && hitEl.tagName.toLowerCase() !== "svg" ? Number(hitEl.getAttribute(PART_IDX_ATTR)) : NaN;
+      const client = { x: e.clientX, y: e.clientY };
+      // A press that never moves picks the shape under it; dragging draws a selection box instead.
+      dragRef.current = {
+        kind: "marquee",
+        start: client,
+        cur: client,
+        hit: owner && Number.isFinite(idx) ? { itemId: owner.getAttribute("data-item-id")!, idx } : null,
+        additive: e.shiftKey,
+        active: false,
+      };
+      return;
+    }
+
     // Check handles of the currently-selected item first.
     if (selectedItem && !selectedItem.locked) {
       const corners = itemWorldCorners(selectedItem);
@@ -213,6 +270,13 @@ export function CanvasArea() {
       const dx = e.clientX - drag.startPointer.x;
       const dy = e.clientY - drag.startPointer.y;
       setView({ panX: drag.startPan.x + dx, panY: drag.startPan.y + dy });
+      return;
+    }
+
+    if (drag.kind === "marquee") {
+      drag.cur = { x: e.clientX, y: e.clientY };
+      if (!drag.active && dist(drag.start, drag.cur) > MARQUEE_THRESHOLD_PX) drag.active = true;
+      if (drag.active) forceRender((n) => n + 1);
       return;
     }
 
@@ -292,7 +356,48 @@ export function CanvasArea() {
     }
   };
 
+  const finishMarquee = (m: Extract<DragMode, { kind: "marquee" }>) => {
+    if (!m.active) {
+      if (m.hit) pickParts(m.hit.itemId, [m.hit.idx], m.additive);
+      else clearPartSelection();
+      return;
+    }
+    const target = selectedItem ?? [...items].reverse().find((i) => i.visible);
+    if (!target) return;
+    const box = {
+      l: Math.min(m.start.x, m.cur.x),
+      r: Math.max(m.start.x, m.cur.x),
+      t: Math.min(m.start.y, m.cur.y),
+      b: Math.max(m.start.y, m.cur.y),
+    };
+    // Dragging left-to-right needs a shape fully inside the box; right-to-left only needs a touch.
+    const crossing = m.cur.x < m.start.x;
+    const removed = new Set(removedPartIdxs(target));
+    const found = new Set<number>();
+    const root = svgRef.current?.querySelector(`svg[data-item-id="${target.id}"]`);
+    root?.querySelectorAll(`[${PART_IDX_ATTR}]`).forEach((el) => {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "g" || tag === "svg" || tag === "style") return;
+      const idx = Number(el.getAttribute(PART_IDX_ATTR));
+      if (removed.has(idx)) return;
+      const r = el.getBoundingClientRect();
+      const inside = r.left >= box.l && r.right <= box.r && r.top >= box.t && r.bottom <= box.b;
+      const touches = r.right >= box.l && r.left <= box.r && r.bottom >= box.t && r.top <= box.b;
+      if (crossing ? touches : inside) found.add(idx);
+    });
+    const additive = m.additive;
+    if (!additive) clearPartSelection();
+    if (found.size > 0) {
+      // Add to (never toggle off) what is already picked, so Shift-drag only ever grows the pick.
+      const merged = new Set(additive && selectedId === target.id ? selectedParts : []);
+      found.forEach((i) => merged.add(i));
+      pickParts(target.id, [...merged], false);
+    }
+  };
+
   const onPointerUp = () => {
+    const drag = dragRef.current;
+    if (drag?.kind === "marquee") finishMarquee(drag);
     dragRef.current = null;
     forceRender((n) => n + 1);
   };
@@ -383,13 +488,21 @@ export function CanvasArea() {
                 <g transform={`translate(0 ${item.naturalHeightMm}) scale(1 -1)`}>
                   {/* Parts left out of the cut (excluded, or in a switched-off colour) are dimmed. */}
                   {(() => {
-                    const skipped = skippedPartIdxs(item);
-                    if (skipped.length === 0) return null;
-                    const selector = skipped.map((idx) => `.vcgb-${item.id} [${PART_IDX_ATTR}="${idx}"]`).join(",");
-                    return <style>{`${selector}{opacity:0.12}`}</style>;
+                    const sel = (idxs: number[]) => idxs.map((idx) => `.vcgb-${item.id} [${PART_IDX_ATTR}="${idx}"]`).join(",");
+                    const removed = removedPartIdxs(item);
+                    const dimmed = dimmedPartIdxs(item);
+                    const picked = item.id === selectedId ? selectedParts : [];
+                    if (removed.length + dimmed.length + picked.length === 0) return null;
+                    const css = [
+                      removed.length ? `${sel(removed)}{opacity:0;pointer-events:none}` : "",
+                      dimmed.length ? `${sel(dimmed)}{opacity:0.12}` : "",
+                      picked.length ? `${sel(picked)}{stroke:#ffb347;stroke-width:3px;vector-effect:non-scaling-stroke;stroke-opacity:1}` : "",
+                    ].join("");
+                    return <style>{css}</style>;
                   })()}
                   <svg
                     className={`vcgb-${item.id}`}
+                    data-item-id={item.id}
                     x={0}
                     y={0}
                     width={item.naturalWidthMm}
@@ -418,6 +531,28 @@ export function CanvasArea() {
             </g>
           );
         })()}
+
+        {dragRef.current?.kind === "marquee" &&
+          dragRef.current.active &&
+          (() => {
+            const m = dragRef.current;
+            const rect = svgRef.current?.getBoundingClientRect();
+            const ox = rect?.left ?? 0;
+            const oy = rect?.top ?? 0;
+            const crossing = m.cur.x < m.start.x;
+            return (
+              <rect
+                x={Math.min(m.start.x, m.cur.x) - ox}
+                y={Math.min(m.start.y, m.cur.y) - oy}
+                width={Math.abs(m.cur.x - m.start.x)}
+                height={Math.abs(m.cur.y - m.start.y)}
+                fill={crossing ? "rgba(57,217,138,0.12)" : "rgba(91,141,238,0.14)"}
+                stroke={crossing ? "#39d98a" : "#5b8dee"}
+                strokeWidth={1}
+                strokeDasharray={crossing ? "4 3" : undefined}
+              />
+            );
+          })()}
 
         {selectedItem &&
           (() => {
@@ -503,6 +638,8 @@ export function CanvasArea() {
           ? "Measure: click two points to see the distance."
           : tool === "pan"
           ? "Pan: drag to move the view."
+          : tool === "parts"
+          ? "Sections: click a shape to pick it (Shift = add more), or drag a box (left-to-right = fully inside, right-to-left = touching), then Delete to remove or Ctrl+G to group the picked ones."
           : "Select: drag body to move, corner handle to resize (Shift = free aspect), top handle to rotate."}
       </div>
     </div>
