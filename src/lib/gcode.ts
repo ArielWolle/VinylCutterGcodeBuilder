@@ -1,5 +1,6 @@
 import type { FrameSettings, MachineSettings, SvgItem } from "../types";
 import { localToWorld } from "./geometryTransform";
+import { isPathIncluded } from "./partFilter";
 import {
   createOffsetArcs,
   createOvercuts,
@@ -23,7 +24,12 @@ export interface GcodeResult {
   estimatedLengthMm: number;
   /** Flattened travel (G0) and cut (G1) moves in machine space, for toolpath visualization. */
   segments: GcodeSegment[];
+  /** Things worth checking before cutting, e.g. geometry that falls outside the cutting frame. */
+  warnings: string[];
 }
+
+/** Slack allowed past the frame edge before a path counts as outside it (rounding / curve sampling). */
+const FRAME_TOLERANCE_MM = 0.5;
 
 function num(n: number, decimals: number): string {
   return n.toFixed(decimals);
@@ -51,6 +57,7 @@ export function generateGcode(
   let pathCount = 0;
   let pointCount = 0;
   let estimatedLengthMm = 0;
+  let outsideFramePaths = 0;
 
   const toMachine = (x: number, y: number): [number, number] => {
     const mx = x + settings.originOffsetX;
@@ -82,10 +89,16 @@ export function generateGcode(
     if (!item.visible || !item.paths) continue;
     for (const path of item.paths) {
       if (path.points.length < 2) continue;
+      if (!isPathIncluded(item, path)) continue;
+      let outside = false;
       const machinePts = path.points.map(([lx, ly]) => {
         const world = localToWorld(item, lx, ly);
+        if (world.x < -FRAME_TOLERANCE_MM || world.x > frame.widthMm + FRAME_TOLERANCE_MM || world.y < -FRAME_TOLERANCE_MM || world.y > frame.heightMm + FRAME_TOLERANCE_MM) {
+          outside = true;
+        }
         return toMachine(world.x, world.y);
       });
+      if (outside) outsideFramePaths++;
       const geoLines = pointsToClosedLoop(machinePts);
       if (geoLines.length === 0) continue;
       entries.push({ lines: geoLines, closed: path.closed });
@@ -170,6 +183,9 @@ export function generateGcode(
     pointCount,
     estimatedLengthMm,
     segments,
+    warnings: outsideFramePaths > 0
+      ? [`${outsideFramePaths} path${outsideFramePaths === 1 ? "" : "s"} fall outside the ${frame.widthMm}\u00D7${frame.heightMm} mm cutting frame - the cut would run past the vinyl/machine area.`]
+      : [],
   };
 }
 

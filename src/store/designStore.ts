@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { EditorTool, FlattenedPath, FrameSettings, SvgItem } from "../types";
-import { flattenSvgGeometry, parseSvgMetadata } from "../lib/svgFlatten";
-import { defaultTransform } from "../lib/geometryTransform";
+import type { EditorTool, FlattenedPath, FrameSettings, ItemTransform, SizeLimit, SvgItem } from "../types";
+import { flattenSvgGeometry, parseSvgDocSize, parseSvgMetadata } from "../lib/svgFlatten";
+import { defaultTransform, itemCenter, itemWorldBBox, localToWorld } from "../lib/geometryTransform";
+import { AUTO_EXCLUDE_GROUP_RE, listColors, includedPaths } from "../lib/partFilter";
 
 // In-flight flatten promises, kept outside the reactive store (purely a de-dupe cache, never
 // rendered) so multiple callers (e.g. clicking "Generate G-code" while a background flatten is
@@ -22,6 +23,8 @@ interface ViewState {
 
 interface DesignState {
   frame: FrameSettings;
+  /** Largest size any item may be placed at; items are scaled down to fit it. */
+  sizeLimit: SizeLimit;
   items: SvgItem[];
   selectedId: string | null;
   tool: EditorTool;
@@ -31,6 +34,7 @@ interface DesignState {
   importing: boolean;
 
   setFrame: (frame: Partial<FrameSettings>) => void;
+  setSizeLimit: (limit: Partial<SizeLimit>) => void;
   setTool: (tool: EditorTool) => void;
   setView: (view: Partial<ViewState>) => void;
 
@@ -41,14 +45,27 @@ interface DesignState {
   removeItem: (id: string) => void;
   selectItem: (id: string | null) => void;
   updateTransform: (id: string, transform: Partial<SvgItem["transform"]>) => void;
+  /** Scales the item down (about its centre) until it fits the size limit. No-op if it already does. */
+  fitItemToLimit: (id: string) => void;
   setItemVisible: (id: string, visible: boolean) => void;
   setItemLocked: (id: string, locked: boolean) => void;
   reorderItem: (id: string, direction: "up" | "down") => void;
   renameItem: (id: string, name: string) => void;
 
+  /** Excludes (or re-includes) source elements, identified by FlattenedPath.partIdx, from the cut. */
+  setPartsExcluded: (id: string, partIdxs: number[], excluded: boolean) => void;
+  /** Turns cutting of one colour (#rrggbb) on or off. */
+  setColorEnabled: (id: string, color: string, enabled: boolean) => void;
+  /** Cuts only this colour, switching every other colour off. */
+  soloColor: (id: string, color: string) => void;
+  /** Re-includes every excluded part and switches every colour back on. */
+  resetCutFilters: (id: string) => void;
+
   setMeasurePoint: (which: "a" | "b", point: { x: number; y: number } | null) => void;
   clearMeasure: () => void;
 }
+
+const DEFAULT_FRAME: FrameSettings = { widthMm: 640, heightMm: 300 };
 
 function centerTransformFor(item: Pick<SvgItem, "naturalWidthMm" | "naturalHeightMm">, frame: FrameSettings) {
   const t = defaultTransform();
@@ -57,10 +74,110 @@ function centerTransformFor(item: Pick<SvgItem, "naturalWidthMm" | "naturalHeigh
   return t;
 }
 
+/**
+ * If the item (axis-aligned, after rotation) is larger than the limit, returns the transform scaled
+ * down uniformly about the item's centre until it fits; otherwise returns it unchanged.
+ */
+function limitTransform(item: SvgItem, next: ItemTransform, limit: SizeLimit): ItemTransform {
+  if (!limit.enabled || limit.widthMm <= 0 || limit.heightMm <= 0) return next;
+  const candidate: SvgItem = { ...item, transform: next };
+  const box = itemWorldBBox(candidate);
+  const w = box.maxX - box.minX;
+  const h = box.maxY - box.minY;
+  const factor = Math.min(1, limit.widthMm / w, limit.heightMm / h);
+  if (factor >= 1 - 1e-9) return next;
+
+  const before = itemCenter(candidate);
+  const scaled: ItemTransform = { ...next, scaleX: next.scaleX * factor, scaleY: next.scaleY * factor };
+  const after = itemCenter({ ...item, transform: scaled });
+  return { ...scaled, x: scaled.x + before.x - after.x, y: scaled.y + before.y - after.y };
+}
+
+/**
+ * Crops the item's box down to the geometry that is actually cut (excluded parts and switched-off
+ * colours don't count). The paths, the native SVG's viewBox and the transform are all re-based
+ * together, and the transform is compensated so the artwork stays exactly where it was on screen.
+ * Returns the item unchanged if it is already tight or nothing is included.
+ */
+function tightenToIncluded(item: SvgItem): SvgItem {
+  const kept = includedPaths(item);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of kept) {
+    for (const [x, y] of p.points) {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (!Number.isFinite(minX) || !item.paths) return item;
+
+  const oldW = item.naturalWidthMm;
+  const oldH = item.naturalHeightMm;
+  const naturalWidthMm = Math.max(maxX - minX, 0.01);
+  const naturalHeightMm = Math.max(maxY - minY, 0.01);
+  const eps = 0.001;
+  if (Math.abs(minX) < eps && Math.abs(minY) < eps && Math.abs(naturalWidthMm - oldW) < eps && Math.abs(naturalHeightMm - oldH) < eps) {
+    return item;
+  }
+
+  // The SVG's declared canvas (width/height/viewBox) often includes extra margin beyond the actual
+  // artwork - cropping the item's bounding box to the cut content keeps the box the user drags and
+  // resizes on the design canvas identical to what gets cut. The native SVG's viewBox is re-cropped
+  // to the same region so both stay in sync.
+  const vb = item.viewBox;
+  const mmPerUnitX = vb.w > 0 ? oldW / vb.w : 1;
+  const mmPerUnitY = vb.h > 0 ? oldH / vb.h : 1;
+  const viewBox = {
+    x: minX / mmPerUnitX + vb.x,
+    y: (oldH - maxY) / mmPerUnitY + vb.y,
+    w: naturalWidthMm / mmPerUnitX,
+    h: naturalHeightMm / mmPerUnitY,
+  };
+  const paths: FlattenedPath[] = item.paths.map((p) => ({
+    ...p,
+    points: p.points.map(([x, y]) => [x - minX, y - minY] as [number, number]),
+  }));
+
+  // Old and new transforms share the same linear part (rotation x scale), so matching where one
+  // point lands in world space - the new local origin - matches everything, at any rotation.
+  const anchor = localToWorld(item, minX, minY);
+  const resized: SvgItem = {
+    ...item,
+    naturalWidthMm,
+    naturalHeightMm,
+    viewBox,
+    paths,
+    transform: { ...item.transform, x: 0, y: 0 },
+  };
+  const origin = localToWorld(resized, 0, 0);
+  return { ...resized, transform: { ...item.transform, x: anchor.x - origin.x, y: anchor.y - origin.y } };
+}
+
+/** Moves the item to the middle of the frame, ignoring rotation (used right after import). */
+function centerOnFrame(item: SvgItem, frame: FrameSettings): SvgItem {
+  const w = item.naturalWidthMm * item.transform.scaleX;
+  const h = item.naturalHeightMm * item.transform.scaleY;
+  return {
+    ...item,
+    transform: { ...item.transform, x: (frame.widthMm - w) / 2, y: (frame.heightMm - h) / 2 },
+  };
+}
+
+/** Applies fn to one item by id. A hoisted function so the store's actions can use it; it only runs
+ *  after useDesignStore exists. */
+function mapItem(id: string, fn: (item: SvgItem) => SvgItem) {
+  useDesignStore.setState((s) => ({ items: s.items.map((i) => (i.id === id ? fn(i) : i)) }));
+}
+
 export const useDesignStore = create<DesignState>()(
   persist(
     (set, get) => ({
-      frame: { widthMm: 640, heightMm: 300 },
+      frame: DEFAULT_FRAME,
+      sizeLimit: { enabled: true, widthMm: DEFAULT_FRAME.widthMm, heightMm: DEFAULT_FRAME.heightMm },
       items: [],
       selectedId: null,
       tool: "select",
@@ -69,6 +186,7 @@ export const useDesignStore = create<DesignState>()(
       importing: false,
 
       setFrame: (frame) => set((s) => ({ frame: { ...s.frame, ...frame } })),
+      setSizeLimit: (limit) => set((s) => ({ sizeLimit: { ...s.sizeLimit, ...limit } })),
       setTool: (tool) => set({ tool, measure: { a: null, b: null } }),
       setView: (view) => set((s) => ({ view: { ...s.view, ...view } })),
 
@@ -95,6 +213,9 @@ export const useDesignStore = create<DesignState>()(
             paths: null,
             visible: true,
             locked: false,
+            excludedParts: [],
+            disabledColors: [],
+            fitOnReady: true,
           };
           set((s) => ({ items: [...s.items, item], selectedId: id }));
 
@@ -116,83 +237,52 @@ export const useDesignStore = create<DesignState>()(
         if (!item || item.paths || !item.rawSvgText) return;
 
         const promise = (async () => {
-          let paths: FlattenedPath[] = [];
+          let rawPaths: FlattenedPath[] = [];
           try {
-            paths = await flattenSvgGeometry(item.rawSvgText, item.naturalWidthMm, item.naturalHeightMm);
+            rawPaths = await flattenSvgGeometry(item.rawSvgText);
           } catch (err) {
             console.error("Failed to flatten SVG geometry for cutting:", err);
-            set((s) => ({ items: s.items.map((i) => (i.id === id ? { ...i, paths } : i)) }));
+            mapItem(id, (i) => ({ ...i, paths: [] }));
             pendingFlattens.delete(id);
             return;
           }
 
-          // The SVG's declared canvas (width/height/viewBox) often includes extra margin beyond the
-          // actual artwork - crop the item's bounding box down to the true content bbox now that we
-          // know it, so the box the user drags/resizes on the design canvas always matches exactly
-          // what gets cut, instead of the design view and G-code preview disagreeing on where the
-          // words sit. The native SVG's viewBox is re-cropped to the same region so both stay in
-          // sync, and the position is compensated so the artwork doesn't visually jump.
-          let minX = Infinity;
-          let minY = Infinity;
-          let maxX = -Infinity;
-          let maxY = -Infinity;
-          for (const p of paths) {
-            for (const [x, y] of p.points) {
-              if (x < minX) minX = x;
-              if (y < minY) minY = y;
-              if (x > maxX) maxX = x;
-              if (y > maxY) maxY = y;
-            }
-          }
+          const rawDoc = parseSvgDocSize(item.rawSvgText);
 
           set((s) => {
             const current = s.items.find((i) => i.id === id);
-            if (!current || !Number.isFinite(minX)) {
-              return { items: s.items.map((i) => (i.id === id ? { ...i, paths } : i)) };
-            }
+            if (!current) return s;
 
-            const oldW = current.naturalWidthMm;
-            const oldH = current.naturalHeightMm;
-            const vb = current.viewBox;
-            const mmPerUnitX = vb.w > 0 ? oldW / vb.w : 1;
-            const mmPerUnitY = vb.h > 0 ? oldH / vb.h : 1;
-
-            const naturalWidthMm = Math.max(maxX - minX, 0.01);
-            const naturalHeightMm = Math.max(maxY - minY, 0.01);
-
-            const viewBox = {
-              x: minX / mmPerUnitX + vb.x,
-              y: (oldH - maxY) / mmPerUnitY + vb.y,
-              w: naturalWidthMm / mmPerUnitX,
-              h: naturalHeightMm / mmPerUnitY,
-            };
-
-            const shiftedPaths: FlattenedPath[] = paths.map((p) => ({
-              closed: p.closed,
-              points: p.points.map(([x, y]) => [x - minX, y - minY] as [number, number]),
+            // flattenSvgGeometry returns points in the original document's space, but the item's
+            // local space may already be cropped (see tightenToIncluded) - e.g. after reloading a
+            // saved session. The current viewBox says exactly where the local origin sits inside
+            // the original document, so shift the points by that to land in local space.
+            const mmPerUnitX = rawDoc.vb.w > 0 ? rawDoc.widthMm / rawDoc.vb.w : 1;
+            const mmPerUnitY = rawDoc.vb.h > 0 ? rawDoc.heightMm / rawDoc.vb.h : 1;
+            const originX = (current.viewBox.x - rawDoc.vb.x) * mmPerUnitX;
+            const originY = (rawDoc.vb.y + rawDoc.vb.h - (current.viewBox.y + current.viewBox.h)) * mmPerUnitY;
+            const paths = rawPaths.map((p) => ({
+              ...p,
+              points: p.points.map(([x, y]) => [x - originX, y - originY] as [number, number]),
             }));
 
-            // Position compensation assumes rotation 0 (the normal case immediately after import);
-            // world = x + lx*scaleX at rotation 0, so shifting the local origin by (minX,minY) needs
-            // the same shift applied to x/y, scaled, to keep the artwork's on-screen position fixed.
-            const { scaleX, scaleY } = current.transform;
-            const x = current.transform.x + minX * scaleX;
-            const y = current.transform.y + minY * scaleY;
+            let next: SvgItem = { ...current, paths };
 
-            return {
-              items: s.items.map((i) =>
-                i.id === id
-                  ? {
-                      ...i,
-                      naturalWidthMm,
-                      naturalHeightMm,
-                      viewBox,
-                      paths: shiftedPaths,
-                      transform: { ...i.transform, x, y },
-                    }
-                  : i
-              ),
-            };
+            // First time only: leave reference geometry (e.g. a board outline) out of the cut.
+            if (!next.partsInitialized) {
+              const auto = new Set<number>(next.excludedParts ?? []);
+              for (const p of paths) if (AUTO_EXCLUDE_GROUP_RE.test(p.partGroup)) auto.add(p.partIdx);
+              next = { ...next, excludedParts: [...auto], partsInitialized: true };
+            }
+
+            next = tightenToIncluded(next);
+
+            if (next.fitOnReady) {
+              const fitted = { ...next, transform: limitTransform(next, next.transform, s.sizeLimit), fitOnReady: false };
+              next = centerOnFrame(fitted, s.frame);
+            }
+
+            return { items: s.items.map((i) => (i.id === id ? next : i)) };
           });
           pendingFlattens.delete(id);
         })();
@@ -213,7 +303,14 @@ export const useDesignStore = create<DesignState>()(
 
       updateTransform: (id, transform) =>
         set((s) => ({
-          items: s.items.map((i) => (i.id === id ? { ...i, transform: { ...i.transform, ...transform } } : i)),
+          items: s.items.map((i) =>
+            i.id === id ? { ...i, transform: limitTransform(i, { ...i.transform, ...transform }, s.sizeLimit) } : i
+          ),
+        })),
+
+      fitItemToLimit: (id) =>
+        set((s) => ({
+          items: s.items.map((i) => (i.id === id ? { ...i, transform: limitTransform(i, i.transform, s.sizeLimit) } : i)),
         })),
 
       setItemVisible: (id, visible) =>
@@ -236,6 +333,36 @@ export const useDesignStore = create<DesignState>()(
       renameItem: (id, name) =>
         set((s) => ({ items: s.items.map((i) => (i.id === id ? { ...i, name } : i)) })),
 
+      setPartsExcluded: (id, partIdxs, excluded) =>
+        mapItem(id, (item) => {
+          const next = new Set(item.excludedParts ?? []);
+          for (const idx of partIdxs) {
+            if (excluded) next.add(idx);
+            else next.delete(idx);
+          }
+          return tightenToIncluded({ ...item, excludedParts: [...next] });
+        }),
+
+      setColorEnabled: (id, color, enabled) =>
+        mapItem(id, (item) => {
+          const next = new Set(item.disabledColors ?? []);
+          if (enabled) next.delete(color);
+          else next.add(color);
+          return tightenToIncluded({ ...item, disabledColors: [...next] });
+        }),
+
+      soloColor: (id, color) =>
+        mapItem(id, (item) =>
+          tightenToIncluded({
+            ...item,
+            disabledColors: listColors(item)
+              .map((c) => c.color)
+              .filter((c) => c !== color),
+          })
+        ),
+
+      resetCutFilters: (id) => mapItem(id, (item) => tightenToIncluded({ ...item, excludedParts: [], disabledColors: [] })),
+
       setMeasurePoint: (which, point) => set((s) => ({ measure: { ...s.measure, [which]: point } })),
       clearMeasure: () => set({ measure: { a: null, b: null } }),
     }),
@@ -248,6 +375,7 @@ export const useDesignStore = create<DesignState>()(
       // after rehydration (see onFinishHydration below) instead of bloating localStorage with it.
       partialize: (state) => ({
         frame: state.frame,
+        sizeLimit: state.sizeLimit,
         items: state.items.map((i) => ({ ...i, paths: null })),
         selectedId: state.selectedId,
         view: state.view,

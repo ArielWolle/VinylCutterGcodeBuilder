@@ -19,6 +19,22 @@ export interface FlattenedPath {
    *  bottom-left, Y increases upward). */
   points: [number, number][];
   closed: boolean;
+  /** Document-order index of the source SVG element (also stamped on the rendered markup as
+   *  data-vcgb-idx), so a part can be excluded from the cut and dimmed on the canvas. */
+  partIdx: number;
+  /** id of the nearest ancestor <g> that has one (e.g. "WHITE-vinyl"), else "(ungrouped)". */
+  partGroup: string;
+  /** The element's own id, or "<tag> #<partIdx>". */
+  partLabel: string;
+  /** Effective colour as lowercase #rrggbb: the fill, or the stroke if the fill is none. */
+  color: string;
+}
+
+/** Limit on how large an item may be placed (axis-aligned size after rotation). */
+export interface SizeLimit {
+  enabled: boolean;
+  widthMm: number;
+  heightMm: number;
 }
 
 export interface SvgViewBox {
@@ -57,6 +73,17 @@ export interface SvgItem {
    * canvas never needs to wait since it only uses naturalWidthMm/HeightMm + the native SVG render.
    */
   paths: FlattenedPath[] | null;
+
+  /** Source elements (FlattenedPath.partIdx) that are NOT cut. Missing in sessions saved by older
+   *  versions, which is treated as "nothing excluded". */
+  excludedParts?: number[];
+  /** Colours (#rrggbb) that are NOT cut, e.g. while cutting one vinyl colour at a time. */
+  disabledColors?: string[];
+  /** Set once the first geometry flatten has auto-excluded reference/"do not cut" groups. */
+  partsInitialized?: boolean;
+  /** Set on a fresh import: after the first flatten, scale the item down to the size limit and
+   *  centre it on the frame. */
+  fitOnReady?: boolean;
 }
 
 /** How the head is actuated between travel and work moves. */

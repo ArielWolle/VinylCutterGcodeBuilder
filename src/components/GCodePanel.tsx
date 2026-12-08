@@ -98,6 +98,11 @@ export function GCodePanel() {
             <span>{result.estimatedLengthMm.toFixed(0)} mm cut</span>
             <span>~{Math.ceil(estimateJobTimeSeconds(result, settings) / 60)} min</span>
           </div>
+          {result.warnings.map((w) => (
+            <p key={w} className="warn small">
+              {w}
+            </p>
+          ))}
           <div className="gcode-preview-wrap" ref={gcodeScrollRef}>
             {jobRunning && (
               <div className="gcode-current-line-highlight" style={{ top: 8 + jobCurrentLine * GCODE_LINE_HEIGHT }} />

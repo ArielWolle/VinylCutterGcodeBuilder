@@ -10,6 +10,9 @@ export interface SvgMetadata {
   innerSvgHTML: string;
 }
 
+/** Attribute stamped on every element of an imported SVG's rendered markup (see parseSvgMetadata). */
+export const PART_IDX_ATTR = "data-vcgb-idx";
+
 const GEOMETRY_TAGS = new Set(["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]);
 
 const SKIP_ANCESTOR_TAGS = new Set(["defs", "clippath", "mask", "symbol", "pattern"]);
@@ -108,6 +111,12 @@ function namespaceIds(svgInner: string, prefix: string): string {
   return result;
 }
 
+/** Declared document size (mm) and viewBox of an SVG, without touching its markup. */
+export function parseSvgDocSize(svgText: string): { widthMm: number; heightMm: number; vb: SvgViewBox } {
+  const doc = new DOMParser().parseFromString(svgText, "image/svg+xml");
+  return resolveDocSizeMm(doc.documentElement);
+}
+
 /**
  * Fast, synchronous parse of just an SVG's document-level metadata (size, viewBox, markup) - no
  * geometry sampling, so this is effectively instant even for very complex files. Used to drop an
@@ -126,6 +135,9 @@ export function parseSvgMetadata(svgText: string, idPrefix: string): SvgMetadata
   }
 
   const { widthMm, heightMm, vb } = resolveDocSizeMm(svg);
+  // Stamp every element with its document-order index so the canvas can dim parts that are
+  // excluded from the cut. flattenSvgGeometry numbers elements the same way (parts are keyed by it).
+  Array.from(svg.querySelectorAll("*")).forEach((el, i) => el.setAttribute(PART_IDX_ATTR, String(i)));
   const innerSvgHTML = namespaceIds(svg.innerHTML, idPrefix);
 
   return {
@@ -209,6 +221,34 @@ function isVisuallyInvisible(el: Element): boolean {
   return fillInvisible && strokeInvisible;
 }
 
+const rgbToHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+
+/** Normalises a computed CSS colour ("rgb(…)", "rgba(…)", "#abc") to lowercase #rrggbb. */
+function cssColorToHex(value: string): string {
+  const rgb = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(value);
+  if (rgb) return `#${rgbToHex(+rgb[1])}${rgbToHex(+rgb[2])}${rgbToHex(+rgb[3])}`;
+  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(value);
+  if (short) return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase();
+  return value.toLowerCase();
+}
+
+/** The colour the element is drawn in: its fill, or its stroke when it has no fill. */
+function elementColor(el: Element): string {
+  const style = window.getComputedStyle(el);
+  const fillVisible = style.fill !== "none" && style.fill !== "transparent" && parseFloat(style.fillOpacity || "1") > 0;
+  return cssColorToHex(fillVisible ? style.fill : style.stroke);
+}
+
+/** id of the nearest ancestor <g> that has one, so parts can be listed under their layer. */
+function ancestorGroupLabel(el: Element, root: Element): string {
+  let node: Element | null = el.parentElement;
+  while (node && node !== root.parentElement) {
+    if (node.tagName.toLowerCase() === "g" && node.id) return node.id;
+    node = node.parentElement;
+  }
+  return "(ungrouped)";
+}
+
 function isClosedShape(el: Element): boolean {
   const tag = el.tagName.toLowerCase();
   if (tag === "circle" || tag === "ellipse" || tag === "polygon" || tag === "rect") return true;
@@ -262,6 +302,9 @@ function splitPathIntoSubpathElements(pathEl: Element): { el: SVGGeometryElement
 
     const tempPath = document.createElementNS(SVG_NS, "path");
     tempPath.setAttribute("d", chunk);
+    // The element's own transform must follow its subpaths, or they would be measured untransformed.
+    const ownTransform = pathEl.getAttribute("transform");
+    if (ownTransform) tempPath.setAttribute("transform", ownTransform);
     parent.insertBefore(tempPath, pathEl);
 
     const closed = /[Zz]\s*$/.test(chunk.trim());
@@ -282,12 +325,12 @@ function splitPathIntoSubpathElements(pathEl: Element): { el: SVGGeometryElement
 }
 
 /**
- * Flattens an SVG's cut/draw geometry into mm-space polylines, in the item's local (Y-up,
- * bottom-left origin) space at the *declared* naturalWidthMm x naturalHeightMm scale (from
- * parseSvgMetadata) - not a recomputed tightest content bbox - so this can run independently in
- * the background without ever changing the item's on-canvas size/position that the user is
- * already looking at and possibly dragging. The caller (designStore.ensureItemGeometry) tightens
- * the box to the actual content afterwards.
+ * Flattens an SVG's cut/draw geometry into mm-space polylines, in the *original document's* Y-up,
+ * bottom-left-origin space (its declared width x height, from parseSvgDocSize) - not a recomputed
+ * tightest content bbox - so this can run independently in the background without ever changing
+ * the item's on-canvas size/position that the user is already looking at and possibly dragging.
+ * The caller (designStore.ensureItemGeometry) shifts the points into the item's current local
+ * space and tightens the box to the content that is actually cut.
  *
  * Uses the browser's native SVG geometry engine (getTotalLength / getPointAtLength / getCTM) so
  * nested transforms and curve/arc math are handled correctly for us, and yields back to the
@@ -297,14 +340,11 @@ function splitPathIntoSubpathElements(pathEl: Element): { el: SVGGeometryElement
  * bakes in the viewBox's origin offset and its scale to the declared width/height - so sampled
  * points only need a flat PX_TO_MM conversion, not a second viewBox-based scaling.
  */
-export async function flattenSvgGeometry(
-  svgText: string,
-  naturalWidthMm: number,
-  naturalHeightMm: number
-): Promise<FlattenedPath[]> {
+export async function flattenSvgGeometry(svgText: string): Promise<FlattenedPath[]> {
   const doc = new DOMParser().parseFromString(svgText, "image/svg+xml");
   const svg = doc.documentElement as unknown as SVGSVGElement;
   if (!svg || svg.tagName.toLowerCase() !== "svg") return [];
+  const naturalHeightMm = resolveDocSizeMm(svg).heightMm;
 
   // Must attach to a live document for getCTM/getTotalLength to compute reliably in all browsers.
   const host = document.createElementNS(SVG_NS, "svg");
@@ -322,7 +362,16 @@ export async function flattenSvgGeometry(
     // Pass 1: gather candidate geometry elements + their CTM/length up front (cheap calls),
     // so we can derive a document-wide sampling budget before doing the expensive
     // getPointAtLength() sampling loop below.
-    const candidates: { el: SVGGeometryElement; ctm: DOMMatrix; total: number; closed: boolean }[] = [];
+    const candidates: {
+      el: SVGGeometryElement;
+      ctm: DOMMatrix;
+      total: number;
+      closed: boolean;
+      partIdx: number;
+      partGroup: string;
+      partLabel: string;
+      color: string;
+    }[] = [];
     let totalLenAll = 0;
     for (let i = 0; i < all.length; i++) {
       const el = all[i];
@@ -340,6 +389,10 @@ export async function flattenSvgGeometry(
           ? splitPathIntoSubpathElements(el)
           : [{ el: el as unknown as SVGGeometryElement, closed: isClosedShape(el) }];
 
+      const partGroup = ancestorGroupLabel(el, imported);
+      const partLabel = el.id || `${tag} #${i}`;
+      const color = elementColor(el);
+
       for (const { el: geomEl, closed } of subEntries) {
         if (typeof geomEl.getCTM !== "function" || typeof geomEl.getTotalLength !== "function") continue;
         const ctm = geomEl.getCTM();
@@ -352,7 +405,7 @@ export async function flattenSvgGeometry(
           continue;
         }
 
-        candidates.push({ el: geomEl, ctm, total, closed });
+        candidates.push({ el: geomEl, ctm, total, closed, partIdx: i, partGroup, partLabel, color });
         totalLenAll += Math.max(total, 0);
       }
 
@@ -365,7 +418,7 @@ export async function flattenSvgGeometry(
     // straight into the item's local (Y-up, bottom-left origin) mm space.
     const paths: FlattenedPath[] = [];
     for (let i = 0; i < candidates.length; i++) {
-      const { el, ctm, total, closed } = candidates[i];
+      const { el, ctm, total, closed, partIdx, partGroup, partLabel, color } = candidates[i];
       const pxPoints = samplePoints(el, ctm, total, stepLen);
       if (pxPoints.length >= 2) {
         // getCTM() resolves all the way to the root <svg>'s own established viewport coordinate
@@ -374,7 +427,7 @@ export async function flattenSvgGeometry(
         // naturalWidthMm/HeightMm were derived from. A flat PX_TO_MM conversion is all that's
         // needed; re-applying the viewBox scale here would double-apply it.
         const points: [number, number][] = pxPoints.map(([x, y]) => [x * PX_TO_MM, naturalHeightMm - y * PX_TO_MM]);
-        paths.push({ points, closed });
+        paths.push({ points, closed, partIdx, partGroup, partLabel, color });
       }
 
       if (i % YIELD_EVERY_N_ELEMENTS === 0) await yieldToMain();

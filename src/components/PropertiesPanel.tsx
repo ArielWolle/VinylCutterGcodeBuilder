@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useDesignStore } from "../store/designStore";
 import { useFramePresetsStore } from "../store/framePresetsStore";
+import { CutFiltersSection, SizeLimitSection } from "./CutFiltersPanel";
 
 function NumberField({
   label,
@@ -94,6 +95,8 @@ export function PropertiesPanel() {
         </ul>
       )}
 
+      <SizeLimitSection />
+
       <h3>Selected Item</h3>
       {!item && <p className="muted">Select an item on the canvas to edit its placement.</p>}
       {item && (
@@ -128,6 +131,8 @@ export function PropertiesPanel() {
           >
             Center on frame
           </button>
+
+          <CutFiltersSection item={item} />
         </>
       )}
     </div>

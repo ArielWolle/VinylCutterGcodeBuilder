@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDesignStore } from "../store/designStore";
 import { itemCenter, itemWorldCorners, localToWorld } from "../lib/geometryTransform";
+import { skippedPartIdxs } from "../lib/partFilter";
+import { PART_IDX_ATTR } from "../lib/svgFlatten";
 import type { SvgItem } from "../types";
 
 interface Pt {
@@ -379,7 +381,15 @@ export function CanvasArea() {
                     renders correctly within our Y-up/bottom-left local item space (paths.ts
                     flattens geometry the same way, so both representations line up). */}
                 <g transform={`translate(0 ${item.naturalHeightMm}) scale(1 -1)`}>
+                  {/* Parts left out of the cut (excluded, or in a switched-off colour) are dimmed. */}
+                  {(() => {
+                    const skipped = skippedPartIdxs(item);
+                    if (skipped.length === 0) return null;
+                    const selector = skipped.map((idx) => `.vcgb-${item.id} [${PART_IDX_ATTR}="${idx}"]`).join(",");
+                    return <style>{`${selector}{opacity:0.12}`}</style>;
+                  })()}
                   <svg
+                    className={`vcgb-${item.id}`}
                     x={0}
                     y={0}
                     width={item.naturalWidthMm}
